@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<!--
+  PROTOTYPE, throwaway. Measures how reliable browser location is at real places
+  and how large an area around a place needs to be.
+  Nothing leaves the phone: the policy below blocks every network request.
+  The copied results carry distances and margins, never coordinates.
+  Text is in Spanish because the product owner runs the test herself.
+-->
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<title>Prueba de ubicación</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 560px; padding: 16px; font: 17px/1.5 system-ui, sans-serif; background: #fff; color: #111; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 20px; margin: 32px 0 8px; border-top: 1px solid #ccc; padding-top: 20px; }
+  label { display: block; margin: 12px 0 4px; font-weight: 600; }
+  input, select, button, textarea { width: 100%; font: inherit; padding: 12px; border: 1px solid #777; border-radius: 8px; background: #fff; color: #111; }
+  button { margin-top: 12px; font-weight: 600; cursor: pointer; }
+  button.main { background: #0b4fb3; border-color: #0b4fb3; color: #fff; font-size: 20px; padding: 18px; }
+  button:disabled { opacity: .5; }
+  button.small { width: auto; margin: 0; padding: 6px 12px; font-weight: 400; }
+  .row { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #ddd; }
+  .row span { min-width: 0; overflow-wrap: anywhere; }
+  .box { margin-top: 12px; padding: 14px; border-radius: 8px; background: #eef2f8; white-space: pre-line; }
+  .box:empty { display: none; }
+  .bad { background: #fde8e6; }
+  .note { color: #444; font-size: 15px; }
+  textarea { height: 160px; font-size: 14px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1>Prueba de ubicación</h1>
+<p class="note">Página de prueba. La ubicación no sale de este móvil.</p>
+
+<h2>1. Este móvil</h2>
+<label for="phone">Modelo del móvil</label>
+<input id="phone" placeholder="Por ejemplo: iPhone 13" autocomplete="off">
+
+<h2>2. Lugares</h2>
+<div id="places"></div>
+<label for="placeName">Nombre corto</label>
+<input id="placeName" placeholder="Por ejemplo: Supermercado" autocomplete="off">
+<label for="placeCoords">Coordenadas de la puerta</label>
+<input id="placeCoords" placeholder="51.50070, -0.12460" autocomplete="off">
+<p class="note">En el mapa de Google, en el ordenador: botón derecho sobre la puerta y clic en los números de arriba. Se copian solos.</p>
+<button id="addPlace">Añadir lugar</button>
+<button id="copyLink">Copiar enlace con estos lugares</button>
+<div id="placeMsg" class="box" role="status"></div>
+
+<h2>3. Medir</h2>
+<label for="place">¿En qué lugar estás?</label>
+<select id="place"></select>
+<label for="spot">¿Dónde exactamente?</label>
+<select id="spot">
+  <option>En la puerta, fuera</option>
+  <option>Dentro, cerca de la entrada</option>
+  <option>Dentro, al fondo, en sótano o en otra planta</option>
+  <option>Lejos, a unos 300 m</option>
+  <option>En la puerta, con ubicación precisa apagada</option>
+</select>
+<label for="wifi">¿Wifi encendido? (no hace falta estar conectado)</label>
+<select id="wifi"><option>Sí</option><option>No</option></select>
+<button id="measure" class="main">Medir (20 segundos)</button>
+<div id="live" class="box" role="status"></div>
+
+<h2>4. Resultados</h2>
+<div id="results"></div>
+<button id="copyResults">Copiar resultados</button>
+<div id="copyMsg" class="box" role="status"></div>
+<textarea id="output" readonly hidden aria-label="Resultados"></textarea>
+
+<script>
+{
+const SECONDS = 20;
+const KEY = 'PROTOTYPE-location-test';
+const $ = id => document.getElementById(id);
+const state = { phone: '', places: [], readings: [] };
+try { Object.assign(state, JSON.parse(localStorage.getItem(KEY))); } catch {}
+
+const save = () => {
+  try { localStorage.setItem(KEY, JSON.stringify(state)); }
+  catch { $('copyMsg').textContent = 'Este navegador no guarda datos. Copia los resultados antes de cerrar.'; }
+};
+
+// Accepts exactly what Google Maps copies: "51.50070, -0.12460"
+function parseCoords(text) {
+  const m = text.trim().match(/^\(?\s*(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})\s*\)?$/);
+  if (!m) return null;
+  const lat = +m[1], lng = +m[2];
+  return Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? { lat, lng } : null;
+}
+
+function metresBetween(a, b) {
+  const rad = d => d * Math.PI / 180;
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return Math.round(2 * 6371000 * Math.asin(Math.sqrt(h)));
+}
+
+// Places travel after the "#", which browsers never send to the web server.
+function loadPlacesFromLink() {
+  if (!location.hash) return;
+  try {
+    for (const [name, lat, lng] of JSON.parse(decodeURIComponent(location.hash.slice(1)))) {
+      const coords = parseCoords(`${lat}, ${lng}`);
+      if (coords && !state.places.some(p => p.name === String(name))) state.places.push({ name: String(name), ...coords });
+    }
+    save();
+  } catch { $('placeMsg').textContent = 'El enlace no traía bien los lugares. Pide que te lo envíen otra vez.'; }
+  history.replaceState(null, '', location.pathname);
+}
+
+function row(text, onDelete) {
+  const div = document.createElement('div');
+  div.className = 'row';
+  const span = document.createElement('span');
+  span.textContent = text;
+  const button = document.createElement('button');
+  button.className = 'small';
+  button.textContent = 'Borrar';
+  button.onclick = onDelete;
+  div.append(span, button);
+  return div;
+}
+
+const describe = r => r.error
+  ? `${r.place} · ${r.spot}: FALLO (${r.error})`
+  : `${r.place} · ${r.spot}: a ${r.best.distance} m, margen ${r.best.margin} m`;
+
+function render() {
+  $('phone').value = state.phone;
+  const chosen = $('place').value;
+  $('places').replaceChildren(...state.places.map((p, i) =>
+    row(p.name, () => { state.places.splice(i, 1); save(); render(); })));
+  $('place').replaceChildren(...state.places.map(p => new Option(p.name, p.name)));
+  if (state.places.some(p => p.name === chosen)) $('place').value = chosen;
+  $('results').replaceChildren(...state.readings.map((r, i) =>
+    row(describe(r), () => { state.readings.splice(i, 1); save(); render(); })));
+  $('copyResults').textContent = `Copiar resultados (${state.readings.length})`;
+}
+
+$('phone').oninput = e => { state.phone = e.target.value; save(); };
+
+$('addPlace').onclick = () => {
+  const name = $('placeName').value.trim();
+  const coords = parseCoords($('placeCoords').value);
+  if (!name) return $('placeMsg').textContent = 'Falta el nombre.';
+  if (state.places.some(p => p.name === name)) return $('placeMsg').textContent = 'Ya hay un lugar con ese nombre.';
+  if (!coords) return $('placeMsg').textContent = 'Las coordenadas no valen. Deben ser como 51.50070, -0.12460';
+  state.places.push({ name, ...coords });
+  $('placeName').value = $('placeCoords').value = '';
+  $('placeMsg').textContent = `Añadido: ${name}`;
+  save(); render();
+};
+
+async function copy(text, message, okText) {
+  try { await navigator.clipboard.writeText(text); message.textContent = okText; return true; }
+  catch { message.textContent = 'No se pudo copiar solo. Mantén pulsado el texto de abajo y cópialo.'; $('output').hidden = false; $('output').value = text; return false; }
+}
+
+$('copyLink').onclick = () => {
+  if (!state.places.length) return $('placeMsg').textContent = 'Primero añade un lugar.';
+  const data = state.places.map(p => [p.name, p.lat.toFixed(6), p.lng.toFixed(6)]);
+  copy(location.origin + location.pathname + '#' + encodeURIComponent(JSON.stringify(data)),
+    $('placeMsg'), 'Enlace copiado. Ábrelo en los otros móviles.');
+};
+
+$('measure').onclick = () => {
+  const live = $('live');
+  const place = state.places.find(p => p.name === $('place').value);
+  live.className = 'box bad';
+  if (!state.phone.trim()) return live.textContent = 'Escribe primero el modelo del móvil (paso 1).';
+  if (!place) return live.textContent = 'Añade primero un lugar (paso 2).';
+  if (!navigator.geolocation) return live.textContent = 'Este navegador no da la ubicación.';
+
+  const reading = { time: new Date().toISOString(), phone: state.phone.trim(), place: place.name,
+    spot: $('spot').value, wifi: $('wifi').value, first: null, best: null, last: null, count: 0, error: null };
+  const started = Date.now();
+  let lastError = null, timer = null, ended = false;
+  $('measure').disabled = true;
+  live.className = 'box';
+  live.textContent = 'Si el móvil pregunta, permite la ubicación…';
+
+  const finish = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(timer);
+    navigator.geolocation.clearWatch(watch);
+    if (!reading.best) reading.error = lastError || 'sin respuesta';
+    state.readings.push(reading);
+    save(); render();
+    $('measure').disabled = false;
+    live.className = reading.error ? 'box bad' : 'box';
+    live.textContent = reading.error
+      ? `No se pudo obtener la ubicación: ${reading.error}.\nQueda apuntado: también es un resultado.`
+      : `Guardado.\nEl móvil dice que estás a ${reading.best.distance} m de la puerta.\nMargen de error: ${reading.best.margin} m.`;
+  };
+
+  const watch = navigator.geolocation.watchPosition(pos => {
+    if (ended) return;
+    const fix = {
+      distance: metresBetween(place, { lat: pos.coords.latitude, lng: pos.coords.longitude }),
+      margin: Math.round(pos.coords.accuracy),
+      seconds: Math.round((Date.now() - started) / 1000),
+    };
+    reading.count++;
+    reading.first ??= fix;
+    reading.last = fix;
+    if (!reading.best || fix.margin < reading.best.margin) reading.best = fix;
+    // The clock starts with the first fix, so time spent on the permission prompt does not count.
+    timer ??= setTimeout(finish, SECONDS * 1000);
+    live.textContent = `Midiendo… no cierres la página.\nAhora: a ${fix.distance} m, margen ${fix.margin} m`;
+  }, err => {
+    lastError = { 1: 'permiso denegado', 2: 'ubicación no disponible', 3: 'tardó demasiado' }[err.code] || 'error';
+    if (err.code === 1 || !reading.best) finish();
+  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+};
+
+$('copyResults').onclick = () => {
+  if (!state.readings.length) return $('copyMsg').textContent = 'Todavía no hay mediciones.';
+  const cell = f => f ? `${f.distance};${f.margin};${f.seconds}` : ';;';
+  const lines = state.readings.map(r => [r.time, r.phone, r.place, r.spot, r.wifi,
+    cell(r.first), cell(r.best), cell(r.last), r.count, r.error || ''].join(';'));
+  const text = ['hora;movil;lugar;sitio;wifi;primera_m;primera_margen;primera_s;mejor_m;mejor_margen;mejor_s;ultima_m;ultima_margen;ultima_s;lecturas;error',
+    ...lines, 'navegador: ' + navigator.userAgent].join('\n');
+  copy(text, $('copyMsg'), 'Copiado. Pégalo en un mensaje para enviarlo.');
+};
+
+loadPlacesFromLink();
+render();
+}
+</script>
+</body>
+</html>
